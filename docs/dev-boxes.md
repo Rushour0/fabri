@@ -35,6 +35,9 @@ tools:
 ```
 
 The agent now has `box_run`, `box_write`, `box_put` and `box_get`.
+If the config has a `tools.enabled` list, add the box tools you want to it.
+fabri logs a warning when boxes are set and none of them is listed. Copying
+files needs OpenSSH 8.7 or newer on the machine running fabri.
 
 ## `fabri box` commands
 
@@ -125,7 +128,7 @@ With `prefer: true`:
   memory and uses the one with the most. On a tie, the first in the list wins.
 - The run keeps that box, so its files stay in one place. If the connection
   fails, the next call checks the boxes again and goes back to the same box
-  when it answers.
+  when it answers. Runs that share one registry at the same time share the box.
 - Local tools that run commands or change files (`bash`, `python_exec`,
   `python_eval`, `run_shell_safe`, `write_file`, `edit_file`) are refused while a box answers. When none does, they run as usual, and
   fabri checks the boxes again after 60 seconds.

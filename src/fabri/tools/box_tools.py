@@ -109,7 +109,10 @@ class BoxPicker:
         """The run's box, or None when no allowed box answers."""
         with self._lock:
             if self._current is not None:
-                return self._registry.get(self._current)
+                try:
+                    return self._registry.get(self._current)
+                except BoxError:  # removed while in use
+                    self._current = None
             if self._none_until is not None and self._clock() < self._none_until:
                 return None
             boxes = []
@@ -142,6 +145,11 @@ class BoxPicker:
         # max() keeps the first of equals, so config order breaks ties.
         return max(up, key=lambda bp: (bp[0].name == self._last,
                                        -1 if bp[1].free_mb is None else bp[1].free_mb))[0]
+
+    def reset(self) -> None:
+        """Forget everything, for a new run."""
+        with self._lock:
+            self._current = self._last = self._none_until = None
 
     def use(self, name: str) -> None:
         """Keep a box the agent named, unless the run already has one."""
@@ -244,14 +252,16 @@ class BoxTools:
             raise BoxError(f"box {name!r} is not allowed for this agent; allowed: {', '.join(self.allowed)}")
         return self.registry.get(name)
 
-    def _seen(self, box: Box, exit_code: int | None) -> None:
-        """Note whether ssh reached the box. A timeout (None) says nothing."""
-        if self.picker is None or exit_code is None:
-            return
-        if exit_code == 255:
-            self.picker.lost(box.name)
-        else:
-            self.picker.use(box.name)
+    def _seen(self, box: Box, exit_code: int | None) -> bool:
+        """Note whether the box is reachable and return it. Exit 255 can be
+        the command's own and a timeout (None) can be a slow command, so both
+        ask the box again."""
+        up = True
+        if exit_code is None or exit_code == 255:
+            up = probe_box(box, known_hosts=self.registry.known_hosts, runner=self.runner).ok
+        if self.picker is not None:
+            (self.picker.use if up else self.picker.lost)(box.name)
+        return up
 
     def _local(self, raw: object) -> Path:
         if not isinstance(raw, str) or not raw:
@@ -275,11 +285,13 @@ class BoxTools:
         result = run_on_box(box, command, known_hosts=self.registry.known_hosts,
                             timeout_s=min(float(timeout), MAX_TIMEOUT_S),
                             max_output_bytes=MAX_OUTPUT_BYTES, runner=self.runner)
-        self._seen(box, result["exit_code"])
+        up = self._seen(box, result["exit_code"])
         if result["timed_out"]:
             return tool_error(f"box_run: timed out after {min(float(timeout), MAX_TIMEOUT_S):g}s on {box.name}",
                               result=result)
-        if result.get("ssh_error"):
+        if up:
+            result.pop("ssh_error", None)
+        else:
             return tool_error(f"box_run: ssh to {box.name} failed: {result['stderr'].strip()[:500]}",
                               result=result)
         # A nonzero exit from the command is a result, not a tool failure:
@@ -355,7 +367,16 @@ def register_box_tools(registry: "ToolRegistry", boxes_cfg: object, sandbox_root
         return []
     tools = BoxTools(allowed, sandbox_root, registry=box_registry, runner=runner, prefer=prefer)
     if tools.picker is not None:
-        registry.call_gate = tools.picker.gate
+        picker = tools.picker
+
+        def gate(name: str) -> str | None:
+            # Hold local tools back only when this agent has the box tool to use
+            # instead; `enabled` or a tool scope may have dropped it.
+            needed = "box_write" if name in LOCAL_WRITE_TOOLS else "box_run"
+            return picker.gate(name) if {needed, "box_run"} & set(registry.tools) else None
+
+        registry.add_call_gate(gate)
+        registry.add_run_hook(picker.reset)
     manifests = _manifests(allowed, approval, prefer)
     handlers = {"box_run": tools.run, "box_write": tools.write, "box_put": tools.put, "box_get": tools.get}
     for name in BOX_TOOL_NAMES:

@@ -319,15 +319,20 @@ def build_tools(tools_cfg: dict, *, approver=None) -> ToolRegistry:
             )
     if tools_cfg.get("sources"):
         _register_config_sources(registry, tools_cfg["sources"], tools_cfg.get("policy"), broker=broker)
-    if tools_cfg["enabled"] is not None:
-        registry.tools = {name: m for name, m in registry.tools.items() if name in tools_cfg["enabled"]}
     # Dev boxes are opt-in per agent: no `tools.boxes`, no box tools.
-    # Registered after the `enabled` filter: listing boxes is the opt-in, so an
-    # `enabled` list that predates box tools must not silently drop them.
+    box_names: list[str] = []
     if tools_cfg.get("boxes"):
         from fabri.tools.box_tools import register_box_tools
 
-        register_box_tools(registry, tools_cfg["boxes"], sandbox_root)
+        box_names = register_box_tools(registry, tools_cfg["boxes"], sandbox_root)
+    if tools_cfg["enabled"] is not None:
+        registry.tools = {name: m for name, m in registry.tools.items() if name in tools_cfg["enabled"]}
+        if box_names and not any(name in registry.tools for name in box_names):
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "tools.boxes is set but tools.enabled lists no box tool, so this agent cannot use a box; "
+                "add some of: %s", ", ".join(box_names))
     # With tool retrieval on (or auto), the model may not be shown every tool,
     # so give it find_tools and describe_tool to reach the hidden ones.
     from fabri.orchestrator.retrieval import tool_retrieval_mode

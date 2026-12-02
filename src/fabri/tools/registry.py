@@ -70,9 +70,8 @@ class ToolRegistry:
         # With no approver they are refused: a human has to be in the loop.
         self.approver = approver
         self._broker_gated_names: set[str] = set()
-        # Optional check run before a call: returns why the call must not run
-        # now, or None. Box-first agents use it to hold back local shells.
-        self.call_gate: Callable[[str], str | None] | None = None
+        self._call_gates: list[Callable[[str], str | None]] = []
+        self._run_hooks: list[Callable[[], None]] = []
         # Token budget for a spawned child's summary; build_tools sets it from
         # tools.spawn_summary_max_tokens. None lets the spawn use its default.
         self.spawn_summary_max_tokens: int | None = None
@@ -105,6 +104,19 @@ class ToolRegistry:
         self._callables[manifest.name] = handler
         if owns is not None:
             self._owned_resources.append(owns)
+
+    def add_call_gate(self, gate: Callable[[str], str | None]) -> None:
+        """Add a check run before every call. It returns why the call must not
+        run now, or None. The first refusal wins; a gate that raises refuses."""
+        self._call_gates.append(gate)
+
+    def add_run_hook(self, hook: Callable[[], None]) -> None:
+        """Add a callable run at the start of each agent run on this registry."""
+        self._run_hooks.append(hook)
+
+    def begin_run(self) -> None:
+        for hook in self._run_hooks:
+            hook()
 
     def list(self) -> list[ToolManifest]:
         return list(self.tools.values())
@@ -203,8 +215,11 @@ class ToolRegistry:
         if missing:
             return tool_error(f"{name}: missing required argument(s): {', '.join(missing)}")
         # Before the approver: do not ask a human about a call that will not run.
-        if self.call_gate is not None:
-            reason = self.call_gate(name)
+        for gate in self._call_gates:
+            try:
+                reason = gate(name)
+            except Exception as e:  # noqa: BLE001 -- a broken gate means no
+                return tool_error(f"{name}: call check failed ({type(e).__name__}); the call was not made")
             if reason is not None:
                 return tool_error(f"{name}: {reason}")
         if manifest.approval == "always_approve" and not self._broker_gated(name):

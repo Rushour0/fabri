@@ -380,6 +380,8 @@ def _run_single_attempt(
     subagent_cost_total = [0.0]
     step_count = 0
     run_t0 = time.monotonic()
+    if hasattr(tools, "begin_run"):
+        tools.begin_run()
     tool_usage_t0 = tools.usage_snapshot() if hasattr(tools, "usage_snapshot") else None
 
     def _accumulate(resp_usage: LLMUsage | None) -> None:

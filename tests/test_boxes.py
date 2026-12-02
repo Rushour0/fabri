@@ -219,6 +219,7 @@ def test_tool_run_returns_exit_code_and_output(registry, tmp_path):
 
 def test_tool_run_ssh_failure_is_a_tool_error(registry, tmp_path):
     runner = FakeRunner([RunResult(255, "", "Connection refused")])
+    runner.results.append(RunResult(255, "", "Connection refused"))  # the follow-up check
     result = BoxTools(("gpu1",), tmp_path, registry=registry, runner=runner).run(
         {"box": "gpu1", "command": "ls"})
     assert result["ok"] is False and "Connection refused" in result["error"]
@@ -266,17 +267,18 @@ def test_build_tools_wires_boxes_from_config(tmp_path, monkeypatch):
     assert "box_run" not in build_tools({**cfg, "boxes": []}).tools
 
 
-def test_enabled_list_does_not_drop_box_tools(tmp_path, monkeypatch):
-    """A config with `enabled: [read_file]` and `boxes: [...]` still gets the box tools."""
+def test_enabled_list_limits_box_tools_and_says_so(tmp_path, monkeypatch, caplog):
     from fabri.config import DEFAULT_CONFIG
     from fabri.runtime import build_tools
 
     monkeypatch.setenv("FABRI_HOME", str(tmp_path / "home"))
-    cfg = {**DEFAULT_CONFIG["tools"], "sandbox_root": str(tmp_path), "boxes": ["gpu1"],
-           "enabled": ["read_file"]}
-    names = set(build_tools(cfg).tools)
-    assert {"box_run", "box_put", "box_get"} <= names
-    assert "write_file" not in names
+    cfg = {**DEFAULT_CONFIG["tools"], "sandbox_root": str(tmp_path), "boxes": ["gpu1"]}
+    assert not any(n.startswith("box_") for n in build_tools({**cfg, "enabled": ["read_file"]}).tools)
+    assert "lists no box tool" in caplog.text
+    caplog.clear()
+    names = set(build_tools({**cfg, "enabled": ["read_file", "box_run"]}).tools)
+    assert names == {"read_file", "box_run"} and not caplog.text
+
 
 
 # --- box first ---------------------------------------------------------------
@@ -356,13 +358,52 @@ def test_prefer_retries_boxes_after_a_miss(registry):
 def test_prefer_lost_box_falls_over_and_prefers_the_old_one(registry, tmp_path):
     runner = ProbeRunner({GPU: "900", SPARE: "4000"}, code=255)
     reg = _prefer(registry, tmp_path, runner)
-    assert reg.invoke("box_run", {"command": "ls"})["ok"] is False
+    assert reg.invoke("box_run", {"command": "exit 255"})["result"]["exit_code"] == 255  # box is up
     runner.code, runner.free[GPU] = 0, "9000"
     assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "spare"
     runner.code = 255
-    reg.invoke("box_run", {"command": "ls"})
-    runner.code, runner.free[SPARE] = 0, None
+    runner.free[SPARE] = None
+    assert reg.invoke("box_run", {"command": "ls"})["ok"] is False
+    runner.code = 0
     assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "gpu1"
+
+
+def test_timeout_on_a_dead_box_frees_local_tools(registry, tmp_path):
+    runner = ProbeRunner({GPU: "900", SPARE: None})
+
+    def run(argv, timeout_s):
+        if argv[-1] != boxmod.FREE_MEMORY_COMMAND:
+            runner.free[GPU] = None
+            raise subprocess.TimeoutExpired("ssh", 1)
+        return runner(argv, timeout_s)
+
+    reg = _prefer(registry, tmp_path, run)
+    assert "timed out" in reg.invoke("box_run", {"command": "ls"})["error"]
+    assert reg.invoke("bash", {})["ok"] is True
+
+
+def test_new_run_forgets_the_box_and_a_removed_box_is_safe(registry, tmp_path):
+    runner = ProbeRunner({GPU: "900", SPARE: "4000"})
+    reg = _prefer(registry, tmp_path, runner)
+    reg.invoke("box_run", {"box": "gpu1", "command": "ls"})
+    reg.begin_run()
+    assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "spare"
+    registry.remove("spare")
+    assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "gpu1"
+
+
+def test_gates_compose_and_a_broken_gate_refuses(registry, tmp_path):
+    reg = _prefer(registry, tmp_path, ProbeRunner({GPU: "900", SPARE: None}))
+    reg.add_call_gate(lambda name: 1 / 0 if name == "read_file" else None)
+    assert "ZeroDivisionError" in reg.invoke("read_file", {})["error"]
+    assert "gpu1" in reg.invoke("bash", {})["error"]
+
+
+def test_local_tools_run_when_the_box_tools_were_dropped(registry, tmp_path):
+    reg = _prefer(registry, tmp_path, ProbeRunner({GPU: "900", SPARE: None}))
+    for name in [n for n in reg.tools if n.startswith("box_")]:
+        del reg.tools[name]
+    assert reg.invoke("bash", {})["ok"] is True
 
 
 def test_box_write_makes_the_folder_then_copies(registry, tmp_path):
@@ -398,7 +439,7 @@ def test_prefer_keeps_a_box_the_agent_named(registry, tmp_path):
 def test_without_prefer_nothing_is_gated_and_box_is_required(registry, tmp_path):
     reg = ToolRegistry([], sandbox_root=str(tmp_path))
     register_box_tools(reg, ["gpu1"], tmp_path, box_registry=registry, runner=FakeRunner())
-    assert reg.call_gate is None
+    assert reg._call_gates == []
     assert "missing required" in reg.invoke("box_run", {"command": "ls"})["error"]
     with pytest.raises(ValueError):
         register_box_tools(reg, {"allow": ["gpu1"], "prefer": "yes"}, tmp_path, box_registry=registry)

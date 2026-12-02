@@ -250,7 +250,9 @@ def scp_argv(box: Box, source: str, target: str, known_hosts: Path, *, upload: b
         endpoints = [source, f"{box.destination}:{resolve_remote(box, target)}"]
     else:
         endpoints = [f"{box.destination}:{resolve_remote(box, source)}", target]
-    return ["scp", "-q", *ssh_options(box, known_hosts, connect_timeout_s), "-P", str(box.port), "--",
+    # -s: the SFTP protocol. The old scp protocol hands the remote path to a
+    # shell on the box, where spaces and `;` in a file name would be run.
+    return ["scp", "-q", "-s", *ssh_options(box, known_hosts, connect_timeout_s), "-P", str(box.port), "--",
             *endpoints]
 
 
