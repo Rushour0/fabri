@@ -257,7 +257,7 @@ class BoxTools:
         the command's own and a timeout (None) can be a slow command, so both
         ask the box again."""
         up = True
-        if exit_code is None or exit_code == 255:
+        if exit_code == 255 or (exit_code is None and self.picker is not None):
             up = probe_box(box, known_hosts=self.registry.known_hosts, runner=self.runner).ok
         if self.picker is not None:
             (self.picker.use if up else self.picker.lost)(box.name)

@@ -386,10 +386,41 @@ def test_new_run_forgets_the_box_and_a_removed_box_is_safe(registry, tmp_path):
     runner = ProbeRunner({GPU: "900", SPARE: "4000"})
     reg = _prefer(registry, tmp_path, runner)
     reg.invoke("box_run", {"box": "gpu1", "command": "ls"})
-    reg.begin_run()
-    assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "spare"
+    with reg.run_scope():
+        assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "spare"
+        runner.free[GPU] = "9000"
+        with reg.run_scope():  # an overlapping run joins the same box
+            assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "spare"
+    with pytest.raises(RuntimeError), reg.run_scope():
+        assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "gpu1"
+        raise RuntimeError
+    assert reg._active_runs == 0
+    runner.free[GPU] = "900"
+    with reg.run_scope():
+        assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "spare"
     registry.remove("spare")
     assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "gpu1"
+
+
+def test_repair_attempts_keep_the_box(registry, tmp_path, monkeypatch):
+    from fabri.core import agent
+
+    runner = ProbeRunner({GPU: "900", SPARE: "4000"})
+    reg = _prefer(registry, tmp_path, runner)
+    boxes = []
+
+    def attempt(task, **kw):
+        boxes.append(kw["tools"].invoke("box_run", {"command": "ls"})["result"]["box"])
+        return {}
+
+    def repair(task, result, cfg, kwargs):
+        runner.free[GPU] = "9000"
+        return attempt(task, **kwargs)
+
+    monkeypatch.setattr(agent, "_run_single_attempt", attempt)
+    monkeypatch.setattr(agent, "_run_with_repair", repair)
+    agent.run_agent("t", None, reg, None, repair={"enabled": True})
+    assert boxes == ["spare", "spare"]
 
 
 def test_gates_compose_and_a_broken_gate_refuses(registry, tmp_path):

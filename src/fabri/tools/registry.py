@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Iterator
 
 from fabri.tools.manifest_schema import ToolManifest
 from fabri.tools.result import tool_error, tool_ok
@@ -72,6 +74,8 @@ class ToolRegistry:
         self._broker_gated_names: set[str] = set()
         self._call_gates: list[Callable[[str], str | None]] = []
         self._run_hooks: list[Callable[[], None]] = []
+        self._runs_lock = threading.Lock()
+        self._active_runs = 0
         # Token budget for a spawned child's summary; build_tools sets it from
         # tools.spawn_summary_max_tokens. None lets the spawn use its default.
         self.spawn_summary_max_tokens: int | None = None
@@ -111,12 +115,23 @@ class ToolRegistry:
         self._call_gates.append(gate)
 
     def add_run_hook(self, hook: Callable[[], None]) -> None:
-        """Add a callable run at the start of each agent run on this registry."""
+        """Add a callable run when an agent run starts and no other is active."""
         self._run_hooks.append(hook)
 
-    def begin_run(self) -> None:
-        for hook in self._run_hooks:
-            hook()
+    @contextmanager
+    def run_scope(self) -> Iterator[None]:
+        """Hold around one agent run. Run hooks fire only when no other run is
+        active, so runs that overlap share one state."""
+        with self._runs_lock:
+            if self._active_runs == 0:
+                for hook in self._run_hooks:
+                    hook()
+            self._active_runs += 1
+        try:
+            yield
+        finally:
+            with self._runs_lock:
+                self._active_runs -= 1
 
     def list(self) -> list[ToolManifest]:
         return list(self.tools.values())
