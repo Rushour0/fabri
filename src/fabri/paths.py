@@ -31,3 +31,15 @@ def locks_dir() -> Path:
     d = home() / ".fabri" / "locks"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def user_dir() -> Path:
+    """Machine-wide fabri state: `$FABRI_HOME` if set, else `~/.fabri`.
+
+    Unlike `home()` this does not follow the working directory. It holds what
+    belongs to the person rather than to one project, such as the dev box
+    registry, and matches where `fabri serve` and the Jira poller already keep
+    their state. Created on first use with owner-only permissions."""
+    d = Path(os.environ.get("FABRI_HOME") or (Path.home() / ".fabri")).expanduser()
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return d

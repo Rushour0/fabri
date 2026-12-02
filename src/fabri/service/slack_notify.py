@@ -10,6 +10,9 @@ import urllib.request
 _LOG = logging.getLogger("fabri")
 _CHAT_POST_MESSAGE_URL = "https://slack.com/api/chat.postMessage"
 _CHAT_UPDATE_URL = "https://slack.com/api/chat.update"
+_SET_STATUS_URL = "https://slack.com/api/assistant.threads.setStatus"
+# Slack rotates at most this many loading messages in place of the status.
+THREAD_STATUS_MESSAGES_MAX = 10
 
 
 def _post_message(
@@ -83,6 +86,31 @@ def update_slack_message(
     if blocks is not None:
         payload["blocks"] = blocks
     return _post_message(slack_cfg, payload, _CHAT_UPDATE_URL) is not None
+
+
+def set_slack_thread_status(
+    slack_cfg: dict,
+    channel: str,
+    thread_ts: str,
+    status: str,
+    loading_messages: list[str] | tuple[str, ...] = (),
+) -> bool:
+    """Show "<app name> <status>" under a thread, or clear it with ``status=""``.
+
+    Uses ``assistant.threads.setStatus``. It needs only the ``chat:write``
+    scope and works in ordinary channel threads. Slack clears the line by
+    itself when the app posts a reply in the thread (an edit does not count)
+    or after two minutes with no new call. ``loading_messages`` (at most 10)
+    rotate in place of the status text. Returns False when Slack refuses the
+    call, for example in a workspace where the feature is off.
+    """
+    if not thread_ts:
+        return False
+    payload: dict = {"channel_id": channel, "thread_ts": thread_ts, "status": status}
+    messages = [text for text in loading_messages if text][:THREAD_STATUS_MESSAGES_MAX]
+    if status and messages:
+        payload["loading_messages"] = messages
+    return _post_message(slack_cfg, payload, _SET_STATUS_URL) is not None
 
 
 def open_slack_thread(slack_cfg: dict, channel: str, text: str) -> str | None:

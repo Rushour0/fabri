@@ -280,7 +280,11 @@ fabri inspect-memory "a query"             # test retrieval
 fabri ingest-traces <session-id>           # re-mine a past trace
 fabri ingest app.log --adapter regex       # mine an EXTERNAL log (the Improver)
 fabri ingest --list-adapters               # available log adapters
+fabri box add gpu1 --host 203.0.113.7 --key ~/.ssh/gpu1.pem   # a dev box agents can ssh into
 ```
+
+Dev boxes let an agent run commands on another machine over SSH; see
+[docs/dev-boxes.md](docs/dev-boxes.md).
 
 Each `run` returns an outcome: `success`, `success_with_recovery`
 (finished but a tool call failed along the way), or `incomplete` (hit

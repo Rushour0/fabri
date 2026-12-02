@@ -1,5 +1,6 @@
 import contextvars
 import hashlib
+from contextlib import nullcontext
 import json
 import re
 import subprocess
@@ -1358,10 +1359,12 @@ def run_agent(
         memory_scope=memory_scope,
         preflight=preflight,
     )
-    result = _run_single_attempt(task, **base_kwargs)
-    if not (repair and repair.get("enabled")):
-        return result
-    return _run_with_repair(task, result, repair, base_kwargs)
+    # Repair attempts belong to the same run, so they keep its run-scoped state.
+    with tools.run_scope() if hasattr(tools, "run_scope") else nullcontext():
+        result = _run_single_attempt(task, **base_kwargs)
+        if not (repair and repair.get("enabled")):
+            return result
+        return _run_with_repair(task, result, repair, base_kwargs)
 
 
 def _fill_preflight_input(value: object, task: str) -> object:
