@@ -23,6 +23,9 @@ that thread to answer it. For Studio (non-mention) runs, the configured owned
 channel receives a new run thread when the first question is asked. Posting a
 non-mention run's final result to that thread is a later follow-up.
 
+For the "is working..." thread status, a progress message edited in place,
+and a Block Kit reply layout, see [slack-helpers.md](slack-helpers.md).
+
 ## Embedding surface runs
 
 A Python host can pass `run_dispatcher` to `FabriService` to put a surface run
