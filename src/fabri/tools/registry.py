@@ -70,6 +70,9 @@ class ToolRegistry:
         # With no approver they are refused: a human has to be in the loop.
         self.approver = approver
         self._broker_gated_names: set[str] = set()
+        # Optional check run before a call: returns why the call must not run
+        # now, or None. Box-first agents use it to hold back local shells.
+        self.call_gate: Callable[[str], str | None] | None = None
         # Token budget for a spawned child's summary; build_tools sets it from
         # tools.spawn_summary_max_tokens. None lets the spawn use its default.
         self.spawn_summary_max_tokens: int | None = None
@@ -199,6 +202,11 @@ class ToolRegistry:
         missing = [k for k in (manifest.input_schema or {}).get("required") or [] if k not in args]
         if missing:
             return tool_error(f"{name}: missing required argument(s): {', '.join(missing)}")
+        # Before the approver: do not ask a human about a call that will not run.
+        if self.call_gate is not None:
+            reason = self.call_gate(name)
+            if reason is not None:
+                return tool_error(f"{name}: {reason}")
         if manifest.approval == "always_approve" and not self._broker_gated(name):
             if self.approver is None:
                 return tool_error(f"{name} needs human approval and no approver is configured; "

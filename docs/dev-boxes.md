@@ -34,7 +34,7 @@ tools:
   boxes: [gpu1]
 ```
 
-The agent now has `box_run`, `box_put` and `box_get`.
+The agent now has `box_run`, `box_write`, `box_put` and `box_get`.
 
 ## `fabri box` commands
 
@@ -42,7 +42,7 @@ The agent now has `box_run`, `box_put` and `box_get`.
 |---|---|
 | `fabri box add <name> --host <host> [--user U] [--key PATH] [--port 22] [--workdir DIR] [--replace]` | Register a box. |
 | `fabri box list [--json]` | Show registered boxes. |
-| `fabri box test <name> [--timeout-s 30]` | Run `true` and `uname -a` on the box and print the round trip of `true` (connection setup included). |
+| `fabri box test <name> [--timeout-s 30]` | Run `true` and `uname -a` on the box and print the round trip of `true` (connection setup included) and the free memory. |
 | `fabri box remove <name>` | Forget a box. The key file and the machine are left alone. |
 
 - `--user` defaults to whatever `ssh` would use. Common values: `ec2-user`
@@ -76,6 +76,7 @@ Every call runs the system `ssh` or `scp` with:
 | Tool | Arguments | Returns |
 |---|---|---|
 | `box_run` | `box`, `command`, `timeout_s` (default 60, max 1800) | `exit_code`, `stdout`, `stderr` (each capped at 50KB, with `*_truncated` flags), `seconds` |
+| `box_write` | `box`, `remote_path`, `content` | `ok`, `exit_code`, `stderr` |
 | `box_put` | `box`, `local_path`, `remote_path` | `ok`, `exit_code`, `stderr` |
 | `box_get` | `box`, `remote_path`, `local_path` | `ok`, `exit_code`, `stderr` |
 
@@ -108,6 +109,30 @@ tools:
 Under `fabri run` the approval prompt appears in the terminal; under
 `fabri serve` it is a Studio card. With no approver available the call is
 refused.
+
+### Box first
+
+```yaml
+tools:
+  boxes:
+    allow: [gpu1, build]
+    prefer: true
+```
+
+With `prefer: true`:
+
+- The agent can leave `box` out. fabri asks every listed box for its free
+  memory and uses the one with the most. On a tie, the first in the list wins.
+- The run keeps that box, so its files stay in one place. If the connection
+  fails, the next call checks the boxes again and goes back to the same box
+  when it answers.
+- Local tools that run commands or change files (`bash`, `python_exec`,
+  `python_eval`, `run_shell_safe`, `write_file`, `edit_file`) are refused while a box answers. When none does, they run as usual, and
+  fabri checks the boxes again after 60 seconds.
+- `read_file`, MCP tools and custom tools still run locally.
+- The memory check only reads `/proc/meminfo`. It runs without an approval
+  prompt, even with `approval: always_approve`.
+- Boxes without `/proc/meminfo` (macOS) are used last.
 
 ## Security notes
 

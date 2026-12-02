@@ -302,6 +302,37 @@ def copy_file(box: Box, source: str, target: str, *, upload: bool, known_hosts: 
             "seconds": round(time.monotonic() - started, 3)}
 
 
+# Prints one number, or nothing on a system without /proc/meminfo.
+FREE_MEMORY_COMMAND = "awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo 2>/dev/null; true"
+PROBE_TIMEOUT_S = 15.0
+
+
+@dataclass
+class Probe:
+    """Whether a box answered, and its free memory when it reports one."""
+
+    ok: bool
+    free_mb: int | None = None
+    error: str = ""
+
+
+def probe_box(box: Box, *, known_hosts: Path, timeout_s: float = PROBE_TIMEOUT_S,
+              runner: Runner = subprocess_runner) -> Probe:
+    """Read the memory free on `box`. Changes nothing on it. Never raises."""
+    argv = ["ssh", *ssh_options(box, known_hosts), "-p", str(box.port), "--", box.destination,
+            FREE_MEMORY_COMMAND]
+    try:
+        proc = runner(argv, timeout_s)
+    except subprocess.TimeoutExpired:
+        return Probe(False, error=f"timed out after {timeout_s:g}s")
+    except OSError as e:
+        return Probe(False, error=str(e))
+    if proc.returncode != 0:
+        return Probe(False, error=(proc.stderr or "").strip()[:200] or f"ssh exited {proc.returncode}")
+    text = (proc.stdout or "").strip()
+    return Probe(True, free_mb=int(text) if text.isascii() and text.isdigit() else None)
+
+
 def check_box(box: Box, *, known_hosts: Path, timeout_s: float = 30.0,
              runner: Runner = subprocess_runner,
              clock: Callable[[], float] = time.monotonic) -> dict:

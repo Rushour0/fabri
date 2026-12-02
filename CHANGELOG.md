@@ -8,10 +8,12 @@ that ships.
 
 - Dev boxes: `fabri box add|list|test|remove` registers machines reachable
   with `ssh` and a key (only the key's path is stored). An agent that lists
-  boxes under `tools.boxes` gets `box_run`, `box_put` and `box_get`, which
+  boxes under `tools.boxes` gets `box_run`, `box_write`, `box_put` and `box_get`, which
   run through the system `ssh`/`scp` with batch mode, a fabri-owned
   `known_hosts` and accept-new host keys. Calls may target only listed,
-  registered boxes; set `approval: always_approve` to approve each call. See
+  registered boxes; set `approval: always_approve` to approve each call. Set
+  `prefer: true` to run commands on the box with the most free memory first,
+  with local shell and write tools only when no box answers. See
   `docs/dev-boxes.md`.
 - Slack helpers for hosts that answer in threads: `slack_status.StatusLight`
   keeps the "<App> is working..." thread status (paced, refreshed, off after

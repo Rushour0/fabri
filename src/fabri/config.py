@@ -188,7 +188,9 @@ DEFAULT_CONFIG = {
         "mcp_servers": [],
         # Registered dev boxes (`fabri box add`) this agent may run work on
         # through box_run / box_put / box_get. Empty = no box tools. A list
-        # of names, or {allow: [names], approval: write|always_approve}.
+        # of names, or {allow: [names], approval: write|always_approve,
+        # prefer: true|false}. prefer runs commands on a box first and
+        # refuses local shell tools while one answers.
         "boxes": [],
     },
     "memory": {

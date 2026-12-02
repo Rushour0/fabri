@@ -15,7 +15,7 @@ from fabri import cli
 from fabri.sandbox import boxes as boxmod
 from fabri.sandbox.boxes import (Box, BoxError, BoxRegistry, RunResult, check_box, key_warning, run_on_box,
                                  scp_argv, ssh_argv)
-from fabri.tools.box_tools import BoxTools, parse_boxes_config, register_box_tools
+from fabri.tools.box_tools import BoxPicker, BoxTools, parse_boxes_config, register_box_tools
 from fabri.tools.registry import ToolRegistry
 
 pytestmark = pytest.mark.unit
@@ -247,7 +247,7 @@ def test_register_box_tools_opt_in_and_approval(registry, tmp_path):
     reg = ToolRegistry([], sandbox_root=str(tmp_path))
     names = register_box_tools(reg, {"allow": ["gpu1"], "approval": "always_approve"}, tmp_path,
                                box_registry=registry, runner=FakeRunner())
-    assert names == ["box_run", "box_put", "box_get"]
+    assert names == ["box_run", "box_write", "box_put", "box_get"]
     manifest = reg.tools["box_run"]
     assert manifest.approval == "always_approve"
     assert manifest.input_schema["properties"]["box"]["enum"] == ["gpu1"]
@@ -277,6 +277,138 @@ def test_enabled_list_does_not_drop_box_tools(tmp_path, monkeypatch):
     names = set(build_tools(cfg).tools)
     assert {"box_run", "box_put", "box_get"} <= names
     assert "write_file" not in names
+
+
+# --- box first ---------------------------------------------------------------
+
+
+class ProbeRunner:
+    """Answers memory probes per host (None = unreachable); commands return `code`."""
+
+    def __init__(self, free: dict[str, str | None], code: int = 0) -> None:
+        self.free, self.code = free, code
+        self.probes: list[str] = []
+        self.ran: list[str] = []
+
+    def __call__(self, argv, timeout_s):
+        host = next(h for h in self.free if any(a == h or a.endswith("@" + h) for a in argv))
+        if argv[-1] == boxmod.FREE_MEMORY_COMMAND:
+            self.probes.append(host)
+            value = self.free[host]
+            return RunResult(255, "", "unreachable") if value is None else RunResult(0, value, "")
+        self.ran.append(host)
+        return RunResult(self.code, "ok", "")
+
+
+GPU, SPARE = "203.0.113.7", "spare.example.com"
+
+
+def _prefer(registry, tmp_path, runner) -> ToolRegistry:
+    reg = ToolRegistry([], sandbox_root=str(tmp_path))
+    register_box_tools(reg, {"allow": ["gpu1", "spare", "ghost"], "prefer": True}, tmp_path,
+                       box_registry=registry, runner=runner)
+    for name in ("bash", "read_file", "write_file"):
+        reg.register_callable(reg.tools["box_run"].__class__(
+            name=name, description="", command=[], input_schema={}, output_schema={}),
+            lambda args: {"ok": True, "result": "local"})
+    return reg
+
+
+def test_prefer_picks_most_free_memory_and_keeps_it(registry, tmp_path):
+    runner = ProbeRunner({GPU: "900\n", SPARE: "4000\n"})
+    reg = _prefer(registry, tmp_path, runner)
+    assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "spare"
+    runner.free[GPU] = "9000"
+    assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "spare"
+    assert len(runner.probes) == 2
+
+
+def test_prefer_memory_unknown_is_last_and_probe_is_safe(registry, tmp_path):
+    runner = ProbeRunner({GPU: "", SPARE: "0"})
+    assert _prefer(registry, tmp_path, runner).invoke("box_run", {"command": "ls"})["result"]["box"] == "spare"
+
+
+def test_prefer_refuses_local_shell_only_while_a_box_answers(registry, tmp_path):
+    reg = _prefer(registry, tmp_path, ProbeRunner({GPU: "900", SPARE: None}))
+    refused = reg.invoke("bash", {"command": "ls"})
+    assert refused["ok"] is False and "gpu1" in refused["error"]
+    assert reg.invoke("read_file", {})["ok"] is True
+    assert "box_write" in reg.invoke("write_file", {})["error"]
+    runner = ProbeRunner({GPU: None, SPARE: None})
+    reg = _prefer(registry, tmp_path, runner)
+    assert reg.invoke("bash", {"command": "ls"})["result"] == "local"
+    none = reg.invoke("box_run", {"command": "ls"})
+    assert none["ok"] is False and "no box answered" in none["error"]
+    assert len(runner.probes) == 2  # the miss is remembered
+
+
+def test_prefer_retries_boxes_after_a_miss(registry):
+    now = [0.0]
+    runner = ProbeRunner({GPU: None, SPARE: None})
+    picker = BoxPicker(("gpu1", "spare"), registry, runner, clock=lambda: now[0])
+    assert picker.pick() is None
+    runner.free[GPU] = "10"
+    assert picker.pick() is None
+    now[0] = 61.0
+    assert picker.pick().name == "gpu1"
+
+
+def test_prefer_lost_box_falls_over_and_prefers_the_old_one(registry, tmp_path):
+    runner = ProbeRunner({GPU: "900", SPARE: "4000"}, code=255)
+    reg = _prefer(registry, tmp_path, runner)
+    assert reg.invoke("box_run", {"command": "ls"})["ok"] is False
+    runner.code, runner.free[GPU] = 0, "9000"
+    assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "spare"
+    runner.code = 255
+    reg.invoke("box_run", {"command": "ls"})
+    runner.code, runner.free[SPARE] = 0, None
+    assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "gpu1"
+
+
+def test_box_write_makes_the_folder_then_copies(registry, tmp_path):
+    copied = []
+
+    class Runner(FakeRunner):
+        def __call__(self, argv, timeout_s):
+            if argv[0] == "scp":
+                copied.append(Path(argv[-2]).read_bytes())
+            return super().__call__(argv, timeout_s)
+
+    runner = Runner()
+    tools = BoxTools(("gpu1",), tmp_path, registry=registry, runner=runner)
+    args = {"box": "gpu1", "remote_path": "a b/x.txt", "content": "h\u00e9llo\r\n"}
+    assert tools.write(args)["ok"] is True
+    assert "mkdir -p -- ~/'work/a b'" in runner.calls[0][0][-1]
+    assert runner.calls[1][0][-1] == "ubuntu@203.0.113.7:~/work/a b/x.txt"
+    assert copied == ["h\u00e9llo\r\n".encode()]
+    failed = BoxTools(("gpu1",), tmp_path, registry=registry, runner=FakeRunner([RunResult(1, "", "denied")]))
+    assert failed.write(args)["ok"] is False and len(failed.runner.calls) == 1
+    assert "not allowed" in tools.write({**args, "box": "spare"})["error"]
+    assert tools.write({**args, "content": 1})["ok"] is False
+
+
+def test_prefer_keeps_a_box_the_agent_named(registry, tmp_path):
+    runner = ProbeRunner({GPU: "900", SPARE: "4000"})
+    reg = _prefer(registry, tmp_path, runner)
+    reg.invoke("box_run", {"box": "gpu1", "command": "ls"})
+    assert reg.invoke("box_run", {"command": "ls"})["result"]["box"] == "gpu1"
+    assert runner.probes == []
+
+
+def test_without_prefer_nothing_is_gated_and_box_is_required(registry, tmp_path):
+    reg = ToolRegistry([], sandbox_root=str(tmp_path))
+    register_box_tools(reg, ["gpu1"], tmp_path, box_registry=registry, runner=FakeRunner())
+    assert reg.call_gate is None
+    assert "missing required" in reg.invoke("box_run", {"command": "ls"})["error"]
+    with pytest.raises(ValueError):
+        register_box_tools(reg, {"allow": ["gpu1"], "prefer": "yes"}, tmp_path, box_registry=registry)
+
+
+def test_probe_never_raises(registry):
+    for error in (subprocess.TimeoutExpired("ssh", 1), FileNotFoundError("ssh")):
+        probe = boxmod.probe_box(registry.get("gpu1"), known_hosts=registry.known_hosts,
+                                 runner=FakeRunner([error]))
+        assert probe.ok is False and probe.error
 
 
 # --- cli ---------------------------------------------------------------------

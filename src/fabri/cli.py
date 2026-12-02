@@ -1972,7 +1972,7 @@ def cmd_box_list(args: argparse.Namespace) -> None:
 
 
 def cmd_box_test(args: argparse.Namespace) -> None:
-    from fabri.sandbox.boxes import BoxError, check_box, key_warning
+    from fabri.sandbox.boxes import BoxError, check_box, key_warning, probe_box
 
     registry = _box_registry(args)
     try:
@@ -1993,6 +1993,8 @@ def cmd_box_test(args: argparse.Namespace) -> None:
         sys.exit(1)
     print(f"{box.name}: ok, {result['latency_ms']} ms round trip")
     print(result["uname"])
+    free_mb = probe_box(box, known_hosts=registry.known_hosts, timeout_s=args.timeout_s).free_mb
+    print(f"free memory: {free_mb} MB" if free_mb is not None else "free memory: not reported")
 
 
 def cmd_box_remove(args: argparse.Namespace) -> None:
