@@ -1917,6 +1917,91 @@ def cmd_installs_remove(args: argparse.Namespace) -> None:
 
 
 
+def _box_registry(args: argparse.Namespace):
+    from fabri.sandbox.boxes import BoxRegistry
+
+    return BoxRegistry(Path(args.box_root) if getattr(args, "box_root", None) else None)
+
+
+def _remote_home_path(raw: str) -> str:
+    """Undo the local shell's `~` expansion on a remote path: an unquoted
+    `--workdir ~/work` reaches fabri as /Users/me/work, which is this
+    machine's home, not the box's."""
+    home = str(Path.home())
+    if raw == home:
+        return "~"
+    if raw.startswith(home + "/"):
+        return "~/" + raw[len(home) + 1:]
+    return raw
+
+
+def cmd_box_add(args: argparse.Namespace) -> None:
+    from fabri.sandbox.boxes import DEFAULT_WORKDIR, Box, BoxError, key_warning
+
+    key = None
+    if args.key:
+        key_path = Path(args.key).expanduser().resolve()
+        if not key_path.is_file():
+            print(f"key file not found: {key_path}", file=sys.stderr)
+            sys.exit(1)
+        key = str(key_path)
+        warning = key_warning(key_path)
+        if warning:
+            print(f"warning: {warning}", file=sys.stderr)
+    try:
+        box = Box(name=args.name, host=args.host, user=args.user, key=key, port=args.port,
+                  workdir=_remote_home_path(args.workdir or DEFAULT_WORKDIR))
+        _box_registry(args).add(box, replace=args.replace)
+    except BoxError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+    print(f"added box {box.name}: {box.destination} port {box.port}, workdir {box.workdir}")
+    print(f"check it with: fabri box test {box.name}")
+
+
+def cmd_box_list(args: argparse.Namespace) -> None:
+    boxes = _box_registry(args).list()
+    if args.json:
+        print(json.dumps([box.to_dict() for box in boxes], indent=2))
+        return
+    if not boxes:
+        print("no boxes; add one with: fabri box add <name> --host <host> --key <path>")
+        return
+    for box in boxes:
+        print(f"{box.name:<16} {box.destination}:{box.port:<6} {box.workdir:<20} {box.key or '(ssh default key)'}")
+
+
+def cmd_box_test(args: argparse.Namespace) -> None:
+    from fabri.sandbox.boxes import BoxError, check_box, key_warning
+
+    registry = _box_registry(args)
+    try:
+        box = registry.get(args.name)
+    except BoxError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+    if box.key:
+        if not Path(box.key).is_file():
+            print(f"key file not found: {box.key}", file=sys.stderr)
+            sys.exit(1)
+        warning = key_warning(box.key)
+        if warning:
+            print(f"warning: {warning}", file=sys.stderr)
+    result = check_box(box, known_hosts=registry.known_hosts, timeout_s=args.timeout_s)
+    if not result["ok"]:
+        print(f"{box.name}: FAILED: {result['error']}", file=sys.stderr)
+        sys.exit(1)
+    print(f"{box.name}: ok, {result['latency_ms']} ms round trip")
+    print(result["uname"])
+
+
+def cmd_box_remove(args: argparse.Namespace) -> None:
+    if not _box_registry(args).remove(args.name):
+        print(f"no box named {args.name}", file=sys.stderr)
+        sys.exit(1)
+    print(f"removed box {args.name}. Its key file and the box itself are untouched.")
+
+
 def _install_db_path(args: argparse.Namespace) -> Path:
     """--home-root/installs.db, else $FABRI_INSTALL_DB, else $FABRI_HOME/serve/installs.db."""
     if getattr(args, "home_root", None):
@@ -2737,6 +2822,32 @@ def main() -> None:
         p_cmd.add_argument("--home-root", dest="home_root", default=None,
                            help="The server's --home-root (default: $FABRI_HOME/serve)")
         p_cmd.set_defaults(func=func)
+
+    p_box = sub.add_parser("box", help="Register SSH dev boxes that agents can run work on (see docs/dev-boxes.md)")
+    box_sub = p_box.add_subparsers(dest="box_command", required=True)
+    p_box_add = box_sub.add_parser("add", help="Register a box reachable with ssh")
+    p_box_add.add_argument("name", help="Short name agents use, such as gpu1")
+    p_box_add.add_argument("--host", required=True, help="Hostname or IP address")
+    p_box_add.add_argument("--user", default=None, help="Login user, such as ec2-user or ubuntu (default: ssh's)")
+    p_box_add.add_argument("--key", default=None, help="Private key file; only its path is stored")
+    p_box_add.add_argument("--port", type=int, default=22)
+    p_box_add.add_argument("--workdir", default=None,
+                           help="Directory on the box where commands run (default: ~/fabri-work)")
+    p_box_add.add_argument("--replace", action="store_true", help="Overwrite a box with the same name")
+    p_box_add.set_defaults(func=cmd_box_add)
+    p_box_list = box_sub.add_parser("list", help="List registered boxes")
+    p_box_list.add_argument("--json", action="store_true")
+    p_box_list.set_defaults(func=cmd_box_list)
+    p_box_test = box_sub.add_parser("test", help="Run `true` and `uname -a` on a box and report the round trip")
+    p_box_test.add_argument("name")
+    p_box_test.add_argument("--timeout-s", dest="timeout_s", type=float, default=30.0)
+    p_box_test.set_defaults(func=cmd_box_test)
+    p_box_rm = box_sub.add_parser("remove", help="Forget a box (the key file is left alone)")
+    p_box_rm.add_argument("name")
+    p_box_rm.set_defaults(func=cmd_box_remove)
+    for p_cmd in (p_box_add, p_box_list, p_box_test, p_box_rm):
+        p_cmd.add_argument("--box-root", dest="box_root", default=None,
+                           help="Directory holding boxes.json (default: $FABRI_HOME, then ~/.fabri)")
 
     p_installs = sub.add_parser("installs", help="List or remove Slack, GitHub and Linear workspace installs offline (see fabri connections)")
     installs_sub = p_installs.add_subparsers(dest="installs_command", required=True)

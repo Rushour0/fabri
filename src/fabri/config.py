@@ -186,6 +186,10 @@ DEFAULT_CONFIG = {
         # wrapped as fabri tools named `mcp_<server>_<remote_tool>`.
         # Connection failures are logged and skipped, not fatal.
         "mcp_servers": [],
+        # Registered dev boxes (`fabri box add`) this agent may run work on
+        # through box_run / box_put / box_get. Empty = no box tools. A list
+        # of names, or {allow: [names], approval: write|always_approve}.
+        "boxes": [],
     },
     "memory": {
         # Enables mining run traces into reusable memory entries.

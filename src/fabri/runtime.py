@@ -319,6 +319,11 @@ def build_tools(tools_cfg: dict, *, approver=None) -> ToolRegistry:
             )
     if tools_cfg.get("sources"):
         _register_config_sources(registry, tools_cfg["sources"], tools_cfg.get("policy"), broker=broker)
+    # Dev boxes are opt-in per agent: no `tools.boxes`, no box tools.
+    if tools_cfg.get("boxes"):
+        from fabri.tools.box_tools import register_box_tools
+
+        register_box_tools(registry, tools_cfg["boxes"], sandbox_root)
     if tools_cfg["enabled"] is not None:
         registry.tools = {name: m for name, m in registry.tools.items() if name in tools_cfg["enabled"]}
     # With tool retrieval on (or auto), the model may not be shown every tool,
