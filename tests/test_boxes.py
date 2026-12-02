@@ -266,6 +266,19 @@ def test_build_tools_wires_boxes_from_config(tmp_path, monkeypatch):
     assert "box_run" not in build_tools({**cfg, "boxes": []}).tools
 
 
+def test_enabled_list_does_not_drop_box_tools(tmp_path, monkeypatch):
+    """A config with `enabled: [read_file]` and `boxes: [...]` still gets the box tools."""
+    from fabri.config import DEFAULT_CONFIG
+    from fabri.runtime import build_tools
+
+    monkeypatch.setenv("FABRI_HOME", str(tmp_path / "home"))
+    cfg = {**DEFAULT_CONFIG["tools"], "sandbox_root": str(tmp_path), "boxes": ["gpu1"],
+           "enabled": ["read_file"]}
+    names = set(build_tools(cfg).tools)
+    assert {"box_run", "box_put", "box_get"} <= names
+    assert "write_file" not in names
+
+
 # --- cli ---------------------------------------------------------------------
 
 
