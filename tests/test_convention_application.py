@@ -7,7 +7,7 @@ import time
 import pytest
 
 from fabri.core.agent import run_agent
-from fabri.core.llm import LLMResponse, ScriptedLLMBackend
+from fabri.core.llm import LLMResponse, LLMUsage, ScriptedLLMBackend
 from fabri.memory.compress import count_tokens
 from fabri.memory.conventions import ConventionRecord, render_convention
 from fabri.memory.schema import MemoryEntry
@@ -348,3 +348,70 @@ def test_expired_convention_is_ineligible(
     assert text == ""
     assert meta["retrieved"] == 0
     assert "retrieved_conventions" not in meta
+
+
+def _budget_run(backend: ScriptedLLMBackend) -> dict:
+    return run_agent(
+        "Prepare the SHQ-E1 customer update.",
+        backend,
+        ToolRegistry([]),
+        MemoryStore([_entry(expires_at=time.time() + 3600)]),
+        response_schema=RESPONSE_SCHEMA,
+        response_retries=0,
+        max_cost_usd=0.01,
+        retrieval_config=RetrievalConfig(
+            strategy="dense",
+            importance_weight=0,
+            convention_mining_enabled=True,
+            convention_branch_selection_max_retries=1,
+        ),
+    )
+
+
+# ~$2 on gpt-5-mini pricing: the convention retry alone breaches the cap.
+_EXPENSIVE = LLMUsage(input_tokens=1_000_000, output_tokens=1_000_000, model="gpt-5-mini")
+
+
+def test_valid_convention_retry_is_applied_when_it_breaches_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(retrieval, "embeddings_available", lambda: True)
+    monkeypatch.setattr(retrieval, "embed", lambda text: [1.0])
+    invalid = _selection("no_matching_branch", BRANCH_B)
+    valid = _selection("report_only", BRANCH_A)
+    backend = ScriptedLLMBackend(
+        [
+            LLMResponse(final_text=json.dumps(invalid)),
+            LLMResponse(final_text=json.dumps(valid), usage=_EXPENSIVE),
+        ]
+    )
+
+    result = _budget_run(backend)
+
+    assert backend._i == 2
+    assert result["success"] is True
+    assert result["convention_application"] == "convention_applied:report_only"
+    assert result["structured_output"]["selected_branch_id"] == "report_only"
+
+
+def test_invalid_convention_retry_fails_closed_when_it_breaches_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(retrieval, "embeddings_available", lambda: True)
+    monkeypatch.setattr(retrieval, "embed", lambda text: [1.0])
+    first = _selection("no_matching_branch", BRANCH_B)
+    retry = {**_selection("still_no_branch", BRANCH_B), "response": "Second try."}
+    backend = ScriptedLLMBackend(
+        [
+            LLMResponse(final_text=json.dumps(first)),
+            LLMResponse(final_text=json.dumps(retry), usage=_EXPENSIVE),
+        ]
+    )
+
+    result = _budget_run(backend)
+
+    assert backend._i == 2
+    assert result["success"] is True
+    assert result["convention_application"] == "convention_not_applicable"
+    # Fail closed keeps the latest schema-valid answer untouched.
+    assert result["structured_output"] == retry

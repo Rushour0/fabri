@@ -46,6 +46,9 @@ MAX_STEPS = 10
 # via `tools.max_parallel_spawns`.
 DEFAULT_MAX_PARALLEL_SPAWNS = 4
 DECOMPOSE_TOOL_NAME = "decompose"
+# How much of a rejected structured-output reply the `structured_output` trace
+# event keeps, so a reader can see why it failed without the trace ballooning.
+_STRUCTURED_REJECTED_TEXT_MAX = 2000
 # The orchestrator prompt references these by name, so they must survive
 # tool-retrieval filtering even when the task wording doesn't match them.
 DEFAULT_ALWAYS_INCLUDE_TOOLS = ("spawn_subagent", "ask_user", "decompose")
@@ -571,6 +574,10 @@ def _run_single_attempt(
         last_errors: list[str] = []
         schema_retries = 0
         convention_retries = 0
+        # Set when a corrective retry pushed the run over its cost budget. The
+        # retry's text is still validated on the next pass (the money is
+        # spent, so a valid repair is kept); only further retries stop.
+        budget_stopped = False
         convention_retry_limit = (
             min(
                 1,
@@ -615,16 +622,36 @@ def _run_single_attempt(
                         "convention branch selection invalid: "
                         + (convention_validation.reason or "unknown reason")
                     ]
-            log_event(session_id, {
+            event = {
                 "type": EventType.STRUCTURED_OUTPUT.value,
                 "step": step,
                 "attempt": attempt,
                 "valid": not errors,
                 "errors": errors,
-            })
+            }
+            if errors:
+                # Keep a bounded copy of the rejected reply so a trace reader
+                # can see why it failed (e.g. prose instead of JSON). Same raw
+                # model text the FINAL / FAILED events already carry.
+                event["text"] = text[:_STRUCTURED_REJECTED_TEXT_MAX]
+            if budget_stopped:
+                event["budget_stopped"] = True
+            log_event(session_id, event)
             if not errors:
                 return text, True, None, value
             last_errors = errors
+            if budget_stopped:
+                if convention_validation is not None or convention_retries:
+                    # No budget left to retry the convention selection: fail
+                    # closed exactly as when its retries are exhausted, keeping
+                    # the schema-valid answer untouched.
+                    convention_application_status = "convention_not_applicable"
+                    return (
+                        text, True, None,
+                        value if convention_validation is not None
+                        else last_schema_valid_value,
+                    )
+                break
             if convention_validation is not None:
                 if convention_retries >= convention_retry_limit:
                     # Fail closed WITHOUT mutating the model's schema-valid
@@ -678,13 +705,11 @@ def _run_single_attempt(
             text = resp.final_text
             # Each corrective retry is a real LLM call; stop re-prompting once
             # the run's cost budget is spent rather than burning more on it.
+            # The reply we just paid for is still validated on the next pass:
+            # breaking here would fail the run on the previous attempt's
+            # stale errors while holding a valid answer.
             if _budget_breached():
-                if convention_retries:
-                    # Same fail-closed rule as above: keep the last schema-
-                    # valid answer untouched rather than stripping fields.
-                    convention_application_status = "convention_not_applicable"
-                    return text, True, None, last_schema_valid_value
-                break
+                budget_stopped = True
         detail = "; ".join(last_errors)
         if error_strategy == "warn":
             logger.warning("response_schema not satisfied (returning unvalidated text): %s", detail)

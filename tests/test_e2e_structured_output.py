@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 
 from fabri import QdrantMemoryStore, ScriptedLLMBackend, ToolRegistry, run_agent
-from fabri.core.llm import LLMResponse
+from fabri.core.llm import LLMResponse, LLMUsage
 from fabri.core.outcome import Outcome
 from fabri.events import EventType
 from fabri.orchestrator.traces import read_trace
@@ -189,3 +189,69 @@ def test_no_schema_is_unchanged_passthrough(tmp_path):
     assert out["final_text"] == "just a plain answer"
     assert out["structured_output"] is None
     assert _structured_events(out["session_id"]) == []
+
+
+# A retry that costs ~$2 on gpt-5-mini pricing, far over the $0.01 cap below.
+# The first reply is free so the budget is only breached by the corrective
+# retry itself (the case seen in prod: the repair lands after the cap).
+_EXPENSIVE = LLMUsage(input_tokens=1_000_000, output_tokens=1_000_000, model="gpt-5-mini")
+
+
+def test_valid_retry_kept_when_retry_breaches_budget(tmp_path):
+    script = [
+        LLMResponse(final_text="Here is my answer: 42"),
+        LLMResponse(final_text='{"answer": "42", "confidence": 0.8}', usage=_EXPENSIVE),
+    ]
+    out = run_agent(
+        "q", ScriptedLLMBackend(script), _tools(tmp_path), _store(),
+        response_schema=SCHEMA, response_retries=1, error_strategy="strict",
+        max_cost_usd=0.01,
+    )
+    assert out["success"] is True
+    assert out["outcome"] == Outcome.SUCCESS.value
+    assert out["structured_output"] == {"answer": "42", "confidence": 0.8}
+    evs = _structured_events(out["session_id"])
+    assert [e["valid"] for e in evs] == [False, True]
+    assert [e["attempt"] for e in evs] == [0, 1]
+    assert evs[1].get("budget_stopped") is True
+    # The rejected first reply is kept so a reader can see why it failed.
+    assert evs[0]["text"] == "Here is my answer: 42"
+    assert "text" not in evs[1]
+
+
+def test_invalid_retry_reports_its_own_error_when_budget_breached(tmp_path):
+    script = [
+        LLMResponse(final_text="not json at all"),
+        LLMResponse(final_text='{"answer": "42"}', usage=_EXPENSIVE),
+        # Must never be reached: no further retries once over budget.
+        LLMResponse(final_text='{"answer": "42", "confidence": 0.8}'),
+    ]
+    out = run_agent(
+        "q", ScriptedLLMBackend(script), _tools(tmp_path), _store(),
+        response_schema=SCHEMA, response_retries=2, error_strategy="strict",
+        max_cost_usd=0.01,
+    )
+    assert out["success"] is False
+    assert out["outcome"] == Outcome.INVALID_OUTPUT.value
+    assert out["structured_output"] is None
+    evs = _structured_events(out["session_id"])
+    assert [e["valid"] for e in evs] == [False, False]
+    assert evs[1]["budget_stopped"] is True
+    assert evs[1]["text"] == '{"answer": "42"}'
+    # The run fails on the retry's error (missing `confidence`), not the
+    # stale attempt-0 "not valid JSON" error.
+    failed = next(e for e in read_trace(out["session_id"])
+                  if e.get("type") == EventType.FAILED.value)
+    assert "confidence" in failed["reason"]
+    assert "not valid JSON" not in failed["reason"]
+
+
+def test_rejected_text_in_trace_is_bounded(tmp_path):
+    long_reply = "x" * 5000
+    out = run_agent(
+        "q", ScriptedLLMBackend([LLMResponse(final_text=long_reply)]),
+        _tools(tmp_path), _store(),
+        response_schema=SCHEMA, response_retries=0,
+    )
+    evs = _structured_events(out["session_id"])
+    assert evs[0]["text"] == "x" * 2000

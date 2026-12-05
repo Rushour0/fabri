@@ -6,6 +6,17 @@ that ships.
 
 ## Unreleased
 
+- Fix: when a `response_schema` corrective retry pushes a run over
+  `max_cost_usd`, the retry's reply is now validated before the budget stop.
+  A valid repair is returned as success instead of failing the run with
+  `invalid_output` and the first attempt's stale error. An invalid repair
+  fails (or follows `error_strategy`) with its own error. With convention
+  branch selection, a repair that cannot be retried for budget fails closed
+  as `convention_not_applicable`, the same as when its retries run out. No
+  further retries are sent once the budget is spent.
+- `structured_output` trace events for a rejected reply now carry `text`
+  (the first 2000 characters of the reply), and the event for a retry that
+  breached the budget carries `budget_stopped: true`.
 - Dev boxes: `fabri box add|list|test|remove` registers machines reachable
   with `ssh` and a key (only the key's path is stored). An agent that lists
   boxes under `tools.boxes` gets `box_run`, `box_write`, `box_put` and `box_get`, which
